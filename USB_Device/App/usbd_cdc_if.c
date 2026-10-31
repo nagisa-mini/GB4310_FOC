@@ -26,10 +26,6 @@
 #include "USB.h"
 /* USER CODE END INCLUDE */
 
-/* USER CODE BEGIN INCLUDE */
-
-/* USER CODE END INCLUDE */
-
 /* Private typedef -----------------------------------------------------------*/
 /* Private define ------------------------------------------------------------*/
 /* Private macro -------------------------------------------------------------*/
@@ -283,9 +279,8 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   * @brief  CDC_Transmit_FS
   *         Data to send over USB IN endpoint are sent over CDC interface
   *         through this function.
-  * @note
-  *         数据会先复制到静态 UserTxBufferFS 再启动传输, 调用方的缓冲区
-  *         在函数返回后即可复用; 上一包未发完时返回 USBD_BUSY 且不复制。
+  *         @note
+  *
   *
   * @param  Buf: Buffer of data to be sent
   * @param  Len: Number of data to be sent (in bytes)

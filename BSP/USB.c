@@ -727,7 +727,7 @@ void USB_Command_Process(void)
  */
 void USB_TxProcess(void)
 {
-    uint8_t stage[64];
+    uint8_t stage[63];
     uint32_t n;
 
     if (RingBuffer_IsEmpty(&USB_TxBuffer) || (CDC_Transmit_Ready() == 0u))
