@@ -25,6 +25,12 @@
 /*==============================================================================
  * 数学常量 (FPU 单精度)
  *============================================================================*/
+ 
+/* π 常量 (不依赖 math.h 的 M_PI, 部分工具链不含此宏) */
+#define FOC_PI      3.14159265358979323846f
+#define FOC_INV_PI  0.31830988618379067154f   /* 1/π */
+#define FOC_2PI     6.28318530717958647692f   /* 2π */
+
 #define SQRT_3              1.732050807f
 #define SQRT_3_DIV_2        0.866025403f
 #define INV_SQRT_3          0.577350269f
@@ -33,10 +39,6 @@
 /* q1.31 定点数转换常量 (用于 CORDIC) */
 #define Q31_SCALE           2147483648.0f       /* 2^31 */
 #define Q31_INV_SCALE       4.656612873e-10f    /* 1/2^31 */
-
-/* CORDIC 精度配置: 10 次迭代 (~0.1% 误差, 电机控制最佳平衡点)
- * 6 次=1.5% | 8 次=0.4% | 10 次=0.1% | 12 次=0.025% */
-#define FOC_CORDIC_PRECISION    LL_CORDIC_PRECISION_10CYCLES
 
 /*==============================================================================
  * 类型定义 (FPU 对齐优化)
@@ -65,6 +67,8 @@ typedef struct {
     abc_t       Uabc;           /* 三相输出电压 */
     abc_t       Iabc;           /* 三相电流 (原始+滤波) */
     alphabeta_t Ualpha_beta;    /* α-β 轴电压 */
+    float       cos_theta;      /* cos_theta */
+    float       sin_theta;      /* sin_theta */
     float       ElAngle;        /* 电角度 (rad) */
     float       power;          /* 母线电压 (1 kHz 更新) */
     uint32_t    Tpwm;           /* PWM 周期计数值 */

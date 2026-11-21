@@ -4,15 +4,6 @@
 FOC_State_t FOC_State;
 
 /*==============================================================================
- * 内部常量
- *============================================================================*/
-
-/* π 常量 (不依赖 math.h 的 M_PI, 部分工具链不含此宏) */
-#define FOC_PI      3.14159265358979323846f
-#define FOC_INV_PI  0.31830988618379067154f   /* 1/π */
-#define FOC_2PI     6.28318530717958647692f   /* 2π */
-
-/*==============================================================================
  * 查找表 (LUT): 用查表替代运行时分支
  * 表索引为扇区号 0~6 (扇区 1~6 有效, 索引 0 为占位)
  *============================================================================*/
@@ -62,58 +53,48 @@ static const uint8_t phase_map[7][3] = {
 };
 
 /*==============================================================================
- * CORDIC 硬件加速 sin/cos (直接寄存器访问, 无 HAL 开销)
+ * CORDIC 硬件加速 sin/cos（直接寄存器访问，无 HAL 开销）
  *============================================================================*/
 
 /**
- * @brief  配置 CORDIC 为余弦模式 (FOC_Init 中调用一次)
- * @note   输入 angle/π (q1.31), 输出 {cos(θ), sin(θ)} (q1.31);
- *         精度 10 次迭代 (~0.1% 误差)。
+ * @brief  配置 CORDIC 为余弦模式（FOC_Init 中调用一次）
+ * @note   输入 angle/π（Q1.31），输出 {cos(θ), sin(θ)}（Q1.31）
+ *         PRECISION_6CYCLES = 6 × 4 = 24 次迭代，
  */
 static void cordic_config_cosine(void)
 {
     CORDIC->CSR = LL_CORDIC_FUNCTION_COSINE
-                | LL_CORDIC_PRECISION_10CYCLES   /* 10 次迭代, ~0.1% 误差 */
+                | LL_CORDIC_PRECISION_6CYCLES
                 | LL_CORDIC_SCALE_0
-                | LL_CORDIC_NBWRITE_1            /* 1 次 32 位写入: 角度 */
-                | LL_CORDIC_NBREAD_2             /* 2 次 32 位读取: cos, sin */
+                | LL_CORDIC_NBWRITE_1          /* 1 次写：角度 */
+                | LL_CORDIC_NBREAD_2           /* 2 次读：cos, sin */
                 | LL_CORDIC_INSIZE_32BITS
                 | LL_CORDIC_OUTSIZE_32BITS;
 }
 
 /**
  * @brief  用硬件 CORDIC 一次计算 sin(θ) 与 cos(θ)
- * @param  angle 弧度制角度 [0, 2π)
- * @note   硬件约 10 个 CORDIC 时钟完成, 软件 cosf+sinf 需约 400 周期。
+ * @param  angle 弧度制角度，约定 [0, 2π)
+ * @note   零开销模式：写完直接读，读操作自动等待结果，无需轮询 RRDY
+ *         延迟约 6~8 个 AHB 时钟（170 MHz 下 < 50 ns）
  */
-static void cordic_sin_cos(float angle,
-                           float *p_sin,
-                           float *p_cos)
+static inline void cordic_sin_cos(float angle,float *p_sin,float *p_cos)
 {
-    float norm;
-    int32_t q31_angle;
+    /* [0, 2π) → [-π, π)，即 angle/π ∈ [-1, 1) */
+    float norm = angle * FOC_INV_PI;          /* [0, 2) */
 
-    /* 角度归一化: [0, 2π) → [-π, π), 使 angle/π ∈ [-1, 1) */
-    norm = angle * FOC_INV_PI;
     if (norm >= 1.0f)
     {
-        norm -= 2.0f;  /* [π, 2π) → [-π, 0) */
+        norm -= 2.0f;                         /* [π, 2π) → [-π, 0) */
     }
-    /* 转换为 q1.31: int32_t(norm × 2^31) */
-    q31_angle = (int32_t)(norm * Q31_SCALE);
+    /* 若调用方可能传负角/超 2π，改为 while 回绕，见上文 */
 
-    /* 写入 WDATA 后 CORDIC 硬件自动开始计算 */
-    LL_CORDIC_WriteData(CORDIC, (uint32_t)q31_angle);
+    /* 写 WDATA 即启动计算 */
+    LL_CORDIC_WriteData(CORDIC, (uint32_t)(int32_t)(norm * Q31_SCALE));
 
-    /* 等待结果就绪 (10 次迭代 ≈ 10 个 CORDIC 时钟) */
-    while (LL_CORDIC_IsActiveFlag_RRDY(CORDIC) == 0U)
-    {
-        /* 通常 1~2 次循环即就绪 */
-    }
-
-    /* 第 1 次读出 cos(θ), 第 2 次读出 sin(θ), 均为 q1.31 */
-    *p_cos = (float)((int32_t)LL_CORDIC_ReadData(CORDIC)) * Q31_INV_SCALE;
-    *p_sin = (float)((int32_t)LL_CORDIC_ReadData(CORDIC)) * Q31_INV_SCALE;
+    /* 第 1 个结果 = cos(θ)，第 2 个结果 = sin(θ) */
+    *p_cos = (float)(int32_t)LL_CORDIC_ReadData(CORDIC) * Q31_INV_SCALE;
+    *p_sin = (float)(int32_t)LL_CORDIC_ReadData(CORDIC) * Q31_INV_SCALE;
 }
 
 /*==============================================================================
@@ -122,23 +103,12 @@ static void cordic_sin_cos(float angle,
 
 /**
  * @brief  帕克逆变换: Uαβ = Park⁻¹(Udq, θ)
- * @note   用 cordic_sin_cos() 同时取得 sin/cos, 约 15 周期完成;
- *         软件 cosf()+sinf() 约需 400 周期。
  */
 static void FOC_Rev_Park(FOC_State_t *FOC_State)
 {
-    float sin_theta, cos_theta;
-    float Ud, Uq;
-
-    /* 缓存成员到局部变量 (FPU 寄存器) */
-    Ud = FOC_State->Uqd.d;
-    Uq = FOC_State->Uqd.q;
-
-    cordic_sin_cos(FOC_State->ElAngle, &sin_theta, &cos_theta);
-
     /* Uα = Ud×cosθ - Uq×sinθ, Uβ = Ud×sinθ + Uq×cosθ */
-    FOC_State->Ualpha_beta.alpha = Ud * cos_theta - Uq * sin_theta;
-    FOC_State->Ualpha_beta.beta  = Ud * sin_theta + Uq * cos_theta;
+    FOC_State->Ualpha_beta.alpha = FOC_State->Uqd.d * FOC_State->cos_theta - FOC_State->Uqd.q * FOC_State->sin_theta;
+    FOC_State->Ualpha_beta.beta  = FOC_State->Uqd.d * FOC_State->sin_theta + FOC_State->Uqd.q * FOC_State->cos_theta;
 }
 
 /*==============================================================================
@@ -153,23 +123,14 @@ static void FOC_Rev_Park(FOC_State_t *FOC_State)
  */
 static void FOC_ClarkePark_Currents(FOC_State_t *FOC_State)
 {
-    float sin_theta, cos_theta;
-    float Ia, Ib;
     float Ialpha, Ibeta;
 
-    /* 缓存三相电流到局部变量 */
-    Ia = FOC_State->Iabc.a;
-    Ib = FOC_State->Iabc.b;
-
     /* Clarke: Iabc → Iαβ */
-    Ialpha = Ia;
-    Ibeta  = (Ia + 2.0f * Ib) * INV_SQRT_3;
+    Ialpha = FOC_State->Iabc.a;
+    Ibeta  = (FOC_State->Iabc.a + 2.0f * FOC_State->Iabc.b) * INV_SQRT_3;
 
-    /* Park: Iαβ → Idq (CORDIC 一次给出 sin/cos) */
-    cordic_sin_cos(FOC_State->ElAngle, &sin_theta, &cos_theta);
-
-    FOC_State->Iqd.d = Ialpha * cos_theta + Ibeta * sin_theta;
-    FOC_State->Iqd.q = Ibeta * cos_theta - Ialpha * sin_theta;
+    FOC_State->Iqd.d = Ialpha * FOC_State->cos_theta + Ibeta * FOC_State->sin_theta;
+    FOC_State->Iqd.q = Ibeta * FOC_State->cos_theta - Ialpha * FOC_State->sin_theta;
 }
 
 /*==============================================================================
@@ -386,17 +347,19 @@ void FOC_Stop(void)
  *         TIM7 (1 kHz):   角速度环每拍执行, 角度环 5 分频 (200 Hz);
  *                         每拍输出一行 12 路 PID 遥测。
  */
+ static uint8_t line[192];
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim == &htim1)
     {
-        if (FOC_State.State)
+        /* 谷点 UEV 时 DIR 刚变 0；峰点 UEV 时 DIR=1 */
+        if ((TIM1->CR1 & TIM_CR1_DIR) == 0 && FOC_State.State) 
         {
-            FOC_State.power  = ADC_GetData(ADC_CMD_VBUS);
             ADC_GetCurrents(&FOC_State.Iabc.a, &FOC_State.Iabc.b, &FOC_State.Iabc.c);
             FOC_State.ElAngle = MT6826S_GetData(MT6826S_CMD_ELANGLE);
 
             /* Iabc → Idq (CORDIC 加速) */
+            cordic_sin_cos(FOC_State.ElAngle,&FOC_State.sin_theta,&FOC_State.cos_theta);
             FOC_ClarkePark_Currents(&FOC_State);
 
             /* 电流环: 输出 Udq 电压指令 */
@@ -409,7 +372,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     else if (htim == &htim7)
     {
         static uint8_t counter = 0;
-
+        FOC_State.power  = ADC_GetData(ADC_CMD_VBUS);
         PID_Speed_Loop_Isr();
         if (++counter >= 5)     /* 5 分频 → 200 Hz 角度环 */
         {
@@ -423,7 +386,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
          * 按 12 路最坏情况预留: 每路约 10 字符 + 逗号 + CRLF。 */
         float telemetry[PID_TELEM_COUNT];
         PID_GetTelemetry(telemetry);
-        uint8_t line[192];
         const size_t n = Fmt_LineU8(line, sizeof(line), telemetry,
                                     (uint8_t)PID_TELEM_COUNT, 4u);
         if (n != 0u && RingBuffer_GetFree(&USB_TxBuffer) > n)

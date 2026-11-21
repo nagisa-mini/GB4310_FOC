@@ -26,7 +26,7 @@ enum
 #define ANGLE_RAW_FULL      32768.0f    /* 15 位角度满量程 */
 #define ANGLE_DEG_FULL      360.0f      /* 一圈角度 (度) */
 
-#define MT_TRIG_CC4         4245U       /* TIM1 CC4 比较值: 载波峰值处触发 (与 ADC 注入组一致) */
+#define MT_TRIG_CC4         10U       /* TIM1 CC4 比较值: 载波峰值处触发 (与 ADC 注入组一致) */
 
 /* 角度状态 (仅本模块使用) */
 static MT6826S_State_t MT6826S_State =
@@ -158,7 +158,7 @@ float MT6826S_GetData(uint8_t cmd)
 
 /**
  * @brief  TIM1 CC4 比较中断回调 (载波峰值处)
- * @note   仅在计数器递减 (峰值刚过) 且处于运行模式时发起角度读取,
+ * @note   仅在计数器递增且处于运行模式时发起角度读取,
  *         采样点与 ADC 注入组保持一致。
  */
 void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
@@ -168,7 +168,7 @@ void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
         return;
     }
 
-    if ((TIM1->CR1 & TIM_CR1_DIR) != 0 && MT6826S_State.MODE == MT_MODE_RUN)
+    if ((TIM1->CR1 & TIM_CR1_DIR) == 0 && MT6826S_State.MODE == MT_MODE_RUN)
     {
         MT6826S_Continue_ReadAngle();
     }
